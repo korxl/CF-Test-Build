@@ -1,0 +1,223 @@
+name: build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      ipa_url:
+        description: HTTPS URL of the base IPA (overrides repository configuration)
+        required: false
+        type: string
+      ipa_sha256:
+        description: Expected SHA-256 of the base IPA
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-14
+    timeout-minutes: 90
+    env:
+      THEOS: ${{ runner.temp }}/theos
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install Theos and iPhoneOS 16.5 SDK
+        shell: bash
+        run: |
+          git clone --depth 1 --recursive https://github.com/theos/theos.git "$THEOS"
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks.git "$RUNNER_TEMP/theos-sdks"
+          git -C "$RUNNER_TEMP/theos-sdks" sparse-checkout set iPhoneOS16.5.sdk
+          test -d "$RUNNER_TEMP/theos-sdks/iPhoneOS16.5.sdk"
+          mkdir -p "$THEOS/sdks"
+          cp -R "$RUNNER_TEMP/theos-sdks/iPhoneOS16.5.sdk" "$THEOS/sdks/"
+
+      - name: Build arm64 dylib
+        run: |
+          make
+          test -f .theos/obj/arm64/CounterFlame.dylib
+          python3 tools/macho_info.py --require-arm64 .theos/obj/arm64/CounterFlame.dylib
+
+      - name: Verify Mach-O patcher
+        run: |
+          python3 -m py_compile tools/macho_info.py tools/inject_dylib.py tools/verify_macho.py tools/repack.py
+          python3 tools/verify_macho.py --self-test
+
+      - name: Prepare IPA workspace
+        run: |
+          sudo mkdir -p /work/base /work/build /work/out
+          sudo chown -R "$(id -un)" /work
+
+      - name: Resolve base IPA source and checksum
+        id: base
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          IPA_URL_INPUT: ${{ inputs.ipa_url }}
+          IPA_URL_VARIABLE: ${{ vars.CF_BASE_IPA_URL }}
+          IPA_URL_SECRET: ${{ secrets.CF_BASE_IPA_URL }}
+          IPA_SHA_INPUT: ${{ inputs.ipa_sha256 }}
+          IPA_SHA_VARIABLE: ${{ vars.CF_BASE_IPA_SHA256 }}
+          IPA_SHA_SECRET: ${{ secrets.CF_BASE_IPA_SHA256 }}
+        run: |
+          if [[ -n "$IPA_URL_INPUT" ]]; then
+            BASE_URL="$IPA_URL_INPUT"
+            AUTH_REQUIRED=false
+          elif [[ -n "$IPA_URL_VARIABLE" ]]; then
+            BASE_URL="$IPA_URL_VARIABLE"
+            AUTH_REQUIRED=false
+          elif [[ -n "$IPA_URL_SECRET" ]]; then
+            BASE_URL="$IPA_URL_SECRET"
+            AUTH_REQUIRED=true
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Base IPA source is not configured; set CF_BASE_IPA_URL or provide ipa_url when dispatching."
+            exit 0
+          fi
+
+          if [[ "$BASE_URL" != https://* ]]; then
+            echo "::error::The base IPA URL must use HTTPS."
+            exit 1
+          fi
+
+          if [[ -n "$IPA_SHA_INPUT" ]]; then
+            EXPECTED_SHA="$IPA_SHA_INPUT"
+          elif [[ -n "$IPA_SHA_VARIABLE" ]]; then
+            EXPECTED_SHA="$IPA_SHA_VARIABLE"
+          elif [[ -n "$IPA_SHA_SECRET" ]]; then
+            EXPECTED_SHA="$IPA_SHA_SECRET"
+          else
+            echo "::error::Set CF_BASE_IPA_SHA256 or provide ipa_sha256 when dispatching; refusing an unverified IPA."
+            exit 1
+          fi
+
+          if [[ ! "$EXPECTED_SHA" =~ ^[[:xdigit:]]{64}$ ]]; then
+            echo "::error::The expected SHA-256 must contain exactly 64 hexadecimal characters."
+            exit 1
+          fi
+          EXPECTED_SHA="$(printf '%s' "$EXPECTED_SHA" | tr '[:upper:]' '[:lower:]')"
+          URL_HASH="$(printf '%s' "$BASE_URL" | shasum -a 256 | awk '{print $1}')"
+          echo "url_hash=$URL_HASH" >> "$GITHUB_OUTPUT"
+          echo "sha256=$EXPECTED_SHA" >> "$GITHUB_OUTPUT"
+          echo "auth_required=$AUTH_REQUIRED" >> "$GITHUB_OUTPUT"
+          echo "available=true" >> "$GITHUB_OUTPUT"
+
+      - name: Restore cached base IPA
+        if: github.event_name == 'workflow_dispatch' && steps.base.outputs.available == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/cf-base/CounterFlame.ipa
+          key: counterflame-base-${{ steps.base.outputs.url_hash }}-${{ steps.base.outputs.sha256 }}
+
+      - name: Download, verify, and stage base IPA
+        id: download
+        if: github.event_name == 'workflow_dispatch' && steps.base.outputs.available == 'true'
+        shell: bash
+        env:
+          IPA_URL_INPUT: ${{ inputs.ipa_url }}
+          IPA_URL_VARIABLE: ${{ vars.CF_BASE_IPA_URL }}
+          IPA_URL_SECRET: ${{ secrets.CF_BASE_IPA_URL }}
+          EXPECTED_SHA: ${{ steps.base.outputs.sha256 }}
+          AUTH_REQUIRED: ${{ steps.base.outputs.auth_required }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/cf-base" /work/base
+          CACHED_IPA="$RUNNER_TEMP/cf-base/CounterFlame.ipa"
+          if [[ -f "$CACHED_IPA" ]] && ! printf '%s  %s\n' "$EXPECTED_SHA" "$CACHED_IPA" | shasum -a 256 -c - >/dev/null 2>&1; then
+            rm -f "$CACHED_IPA"
+          fi
+
+          if [[ ! -f "$CACHED_IPA" ]]; then
+            if [[ -n "$IPA_URL_INPUT" ]]; then
+              BASE_URL="$IPA_URL_INPUT"
+            elif [[ -n "$IPA_URL_VARIABLE" ]]; then
+              BASE_URL="$IPA_URL_VARIABLE"
+            else
+              BASE_URL="$IPA_URL_SECRET"
+            fi
+            TEMP_IPA="$CACHED_IPA.part"
+            rm -f "$TEMP_IPA"
+            if [[ "$AUTH_REQUIRED" == "true" ]]; then
+              curl --location --fail --silent --show-error --retry 3 \
+                --header "Authorization: Bearer $GITHUB_TOKEN" \
+                --output "$TEMP_IPA" "$BASE_URL"
+            else
+              curl --location --fail --silent --show-error --retry 3 \
+                --output "$TEMP_IPA" "$BASE_URL"
+            fi
+            mv "$TEMP_IPA" "$CACHED_IPA"
+          fi
+
+          printf '%s  %s\n' "$EXPECTED_SHA" "$CACHED_IPA" | shasum -a 256 -c -
+          cp "$CACHED_IPA" /work/base/CounterFlame.ipa
+          echo "available=true" >> "$GITHUB_OUTPUT"
+
+      - name: Package unsigned test IPA
+        id: repack
+        if: github.event_name == 'workflow_dispatch' && steps.download.outputs.available == 'true'
+        run: |
+          python3 tools/repack.py
+          echo "ipa_available=true" >> "$GITHUB_OUTPUT"
+
+      - name: Install AWS CLI for R2 upload
+        if: steps.repack.outputs.ipa_available == 'true'
+        run: |
+          if ! command -v aws >/dev/null 2>&1; then
+            brew install awscli
+          fi
+          aws --version
+
+      - name: Upload IPA to Cloudflare R2
+        if: steps.repack.outputs.ipa_available == 'true'
+        shell: bash
+        env:
+          R2_ACCOUNT_ID: ${{ vars.R2_ACCOUNT_ID }}
+          R2_BUCKET: ${{ vars.R2_BUCKET }}
+          R2_PUBLIC_BASE_URL: ${{ vars.R2_PUBLIC_BASE_URL }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          AWS_EC2_METADATA_DISABLED: "true"
+        run: |
+          if [[ -z "$R2_ACCOUNT_ID" || -z "$R2_BUCKET" || -z "$AWS_ACCESS_KEY_ID" || -z "$AWS_SECRET_ACCESS_KEY" ]]; then
+            echo "::error::Configure R2_ACCOUNT_ID and R2_BUCKET as Actions variables, and R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY as Actions secrets."
+            exit 1
+          fi
+
+          IPA=/work/out/CounterFlame-modded.ipa
+          OBJECT_KEY=counterflame/test-build/CounterFlame-modded.ipa
+          ENDPOINT="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
+          aws s3 cp "$IPA" "s3://${R2_BUCKET}/${OBJECT_KEY}" \
+            --endpoint-url "$ENDPOINT" --region auto \
+            --content-type application/octet-stream --only-show-errors --no-progress
+
+          if [[ -n "$R2_PUBLIC_BASE_URL" ]]; then
+            DOWNLOAD_URL="${R2_PUBLIC_BASE_URL%/}/${OBJECT_KEY}"
+            LINK_NOTE="Configured public URL"
+          else
+            DOWNLOAD_URL="$(aws s3 presign "s3://${R2_BUCKET}/${OBJECT_KEY}" \
+              --endpoint-url "$ENDPOINT" --region auto --expires-in 604800)"
+            LINK_NOTE="Temporary signed URL; expires in 7 days"
+          fi
+
+          FILE_SHA="$(shasum -a 256 "$IPA" | awk '{print $1}')"
+          FILE_SIZE="$(stat -f%z "$IPA")"
+          {
+            echo "### CounterFlame test IPA"
+            echo "- Size: ${FILE_SIZE} bytes"
+            echo "- SHA-256: \\`${FILE_SHA}\\`"
+            echo "- ${LINK_NOTE}: ${DOWNLOAD_URL}"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "Uploaded: ${DOWNLOAD_URL}"
+
+      - name: Upload dylib
+        uses: actions/upload-artifact@v4
+        with:
+          name: CounterFlame-dylib
+          path: .theos/obj/arm64/CounterFlame.dylib
+          retention-days: 1

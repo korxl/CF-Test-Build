@@ -1,0 +1,3 @@
+.theos/
+*.ipa
+__pycache__/
