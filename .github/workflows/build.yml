@@ -21,8 +21,6 @@ jobs:
   build:
     runs-on: macos-14
     timeout-minutes: 90
-    env:
-      THEOS: ${{ runner.temp }}/theos
     steps:
       - name: Check out source
         uses: actions/checkout@v4
@@ -30,6 +28,8 @@ jobs:
       - name: Install Theos and iPhoneOS 16.5 SDK
         shell: bash
         run: |
+          THEOS="$RUNNER_TEMP/theos"
+          echo "THEOS=$THEOS" >> "$GITHUB_ENV"
           git clone --depth 1 --recursive https://github.com/theos/theos.git "$THEOS"
           git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks.git "$RUNNER_TEMP/theos-sdks"
           git -C "$RUNNER_TEMP/theos-sdks" sparse-checkout set iPhoneOS16.5.sdk
