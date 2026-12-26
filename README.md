@@ -25,30 +25,16 @@ The script copies the input into `/work/build`, extracts the copy to `Payload/Co
 
 The Mach-O patcher requires a little-endian thin arm64 executable with `MH_MAGIC_64`, a `__TEXT` section boundary, and enough existing load-command slack. It never moves `__LINKEDIT` or file contents, never removes `LC_CODE_SIGNATURE`, and fails instead of guessing when slack is insufficient. `tools/verify_macho.py` checks the header, command count and sizes, unchanged original load commands, unchanged file size, signature command, and untouched bytes outside the slack region.
 
-## GitHub Actions and Cloudflare R2
+## GitHub Actions delivery
 
-The `macos-14` workflow builds the dylib and runs the Mach-O patcher self-test on pushes and pull requests. The dylib is uploaded as an Actions artifact for 1 day. A manual workflow run downloads and verifies the base IPA, builds the unsigned IPA, and uploads it to R2; the 2.6 GB output is not stored as a GitHub Release asset or Actions artifact.
+The `macos-15` workflow builds the arm64 dylib and runs the Mach-O patcher self-test on pushes and pull requests. A manual workflow run downloads and verifies the base IPA, builds the unsigned test IPA, and uploads it as the single `CounterFlame-modded-IPA` Actions artifact with 1-day retention. Download it from the Artifacts section of the workflow run. The roughly 2.6 GB artifact uses GitHub Actions storage while retained; no Cloudflare account, R2 bucket, or paid storage service is required. When the IPA is not available in a run, the workflow uploads the dylib artifact instead.
 
-Create an R2 account at [Cloudflare sign-up](https://dash.cloudflare.com/sign-up), create a bucket, and make an S3 API token scoped to that bucket with object read/write access. Configure these GitHub Actions values:
+Configure these GitHub Actions repository variables, or provide them as inputs when manually dispatching the workflow:
 
-Repository variables:
-
-- `R2_ACCOUNT_ID`: Cloudflare account ID.
-- `R2_BUCKET`: the R2 bucket name.
-- `R2_PUBLIC_BASE_URL` (optional): a public bucket URL or custom domain. If omitted, the workflow produces a private, presigned download URL that expires in 7 days.
-- `CF_BASE_IPA_URL`: HTTPS URL for the original IPA, if not supplied as a manual workflow input.
+- `CF_BASE_IPA_URL`: HTTPS URL for the original IPA.
 - `CF_BASE_IPA_SHA256`: expected 64-character SHA-256 of that exact IPA.
 
-Repository secrets:
-
-- `R2_ACCESS_KEY_ID`
-- `R2_SECRET_ACCESS_KEY`
-
-For a private base-IPA URL, place `CF_BASE_IPA_URL` and `CF_BASE_IPA_SHA256` in secrets instead. A manual workflow run can override them with `ipa_url` and `ipa_sha256`. The workflow hashes the source URL and checksum into the cache key, rechecks cached bytes, and downloads only on a cache miss or checksum mismatch.
-
-The output is uploaded to `counterflame/test-build/CounterFlame-modded.ipa` and replaced on subsequent manual runs. The download link and output SHA-256 appear in the workflow run summary. R2 supports objects up to 5 TiB and has no egress fee; its published free tier includes 10 GB-month of storage, with usage beyond included amounts billed under current pricing. Cloudflare's managed `r2.dev` URLs are rate-limited for testing; a custom domain is preferable for repeated downloads. See [R2 limits](https://developers.cloudflare.com/r2/platform/limits/) and [R2 pricing](https://developers.cloudflare.com/r2/pricing/).
-
-Do not commit the original IPA or R2 credentials to the repository.
+For a private base-IPA URL, place `CF_BASE_IPA_URL` and `CF_BASE_IPA_SHA256` in repository secrets instead. A manual workflow run can override them with `ipa_url` and `ipa_sha256`. The workflow hashes the source URL and checksum into the cache key, rechecks cached bytes, and downloads only on a cache miss or checksum mismatch. The IPA build is skipped when no source URL is configured; the original IPA is never committed.
 
 ## Install the unsigned IPA
 

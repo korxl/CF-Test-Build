@@ -19,7 +19,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 90
     steps:
       - name: Check out source
@@ -164,58 +164,33 @@ jobs:
           python3 tools/repack.py
           echo "ipa_available=true" >> "$GITHUB_OUTPUT"
 
-      - name: Install AWS CLI for R2 upload
+      - name: Upload test IPA artifact
         if: steps.repack.outputs.ipa_available == 'true'
-        run: |
-          if ! command -v aws >/dev/null 2>&1; then
-            brew install awscli
-          fi
-          aws --version
+        uses: actions/upload-artifact@v4
+        with:
+          name: CounterFlame-modded-IPA
+          path: /work/out/CounterFlame-modded.ipa
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
 
-      - name: Upload IPA to Cloudflare R2
+      - name: Summarize test IPA
         if: steps.repack.outputs.ipa_available == 'true'
         shell: bash
-        env:
-          R2_ACCOUNT_ID: ${{ vars.R2_ACCOUNT_ID }}
-          R2_BUCKET: ${{ vars.R2_BUCKET }}
-          R2_PUBLIC_BASE_URL: ${{ vars.R2_PUBLIC_BASE_URL }}
-          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-          AWS_DEFAULT_REGION: auto
-          AWS_EC2_METADATA_DISABLED: "true"
         run: |
-          if [[ -z "$R2_ACCOUNT_ID" || -z "$R2_BUCKET" || -z "$AWS_ACCESS_KEY_ID" || -z "$AWS_SECRET_ACCESS_KEY" ]]; then
-            echo "::error::Configure R2_ACCOUNT_ID and R2_BUCKET as Actions variables, and R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY as Actions secrets."
-            exit 1
-          fi
-
           IPA=/work/out/CounterFlame-modded.ipa
-          OBJECT_KEY=counterflame/test-build/CounterFlame-modded.ipa
-          ENDPOINT="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
-          aws s3 cp "$IPA" "s3://${R2_BUCKET}/${OBJECT_KEY}" \
-            --endpoint-url "$ENDPOINT" --region auto \
-            --content-type application/octet-stream --only-show-errors --no-progress
-
-          if [[ -n "$R2_PUBLIC_BASE_URL" ]]; then
-            DOWNLOAD_URL="${R2_PUBLIC_BASE_URL%/}/${OBJECT_KEY}"
-            LINK_NOTE="Configured public URL"
-          else
-            DOWNLOAD_URL="$(aws s3 presign "s3://${R2_BUCKET}/${OBJECT_KEY}" \
-              --endpoint-url "$ENDPOINT" --region auto --expires-in 604800)"
-            LINK_NOTE="Temporary signed URL; expires in 7 days"
-          fi
-
           FILE_SHA="$(shasum -a 256 "$IPA" | awk '{print $1}')"
           FILE_SIZE="$(stat -f%z "$IPA")"
           {
             echo "### CounterFlame test IPA"
+            echo "- Artifact: CounterFlame-modded-IPA (available for 1 day)"
             echo "- Size: ${FILE_SIZE} bytes"
-            echo "- SHA-256: \\`${FILE_SHA}\\`"
-            echo "- ${LINK_NOTE}: ${DOWNLOAD_URL}"
+            echo "- SHA-256: \`${FILE_SHA}\`"
+            echo "- Download it from the Artifacts section of this workflow run."
           } >> "$GITHUB_STEP_SUMMARY"
-          echo "Uploaded: ${DOWNLOAD_URL}"
 
       - name: Upload dylib
+        if: steps.repack.outputs.ipa_available != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: CounterFlame-dylib
